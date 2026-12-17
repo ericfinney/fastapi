@@ -6,6 +6,7 @@ import re
 import time
 import base64
 from copy import copy
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Dict, Any, List, Optional, Tuple
 from io import BytesIO
 from pathlib import Path
@@ -202,7 +203,7 @@ def round_nearest_dollar(value):
     if value is None or value == "":
         return None
     try:
-        return round(float(value))
+        return int(Decimal(str(value)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
     except Exception:
         return None
 
@@ -928,6 +929,36 @@ def parse_estimate_from_pdf_bytes(pdf_bytes: bytes) -> dict:
             text = "\n".join(text_parts) + "\n"
             estimate_data = parse_boyd_estimate_from_text(text)
 
+    # pypdf plain extraction can place money before labels or on a different
+    # line. Re-read the final pages in layout mode and match anchored totals.
+    footer_amounts = {}
+    for page in reader.pages[max(0, num_pages - 3):]:
+        layout = page.extract_text(extraction_mode="layout") or ""
+        for service in ("installation","permitting"):
+            if re.search(r"(?im)^\s*"+service+r"[^\n]*\n\s*\*+\s*TBD\b",layout):
+                estimate_data[service+"_tbd"]=True
+        for match in re.finditer(
+            r"(?im)^\s*(SUB[- ]?TOTAL|MARK[- ]?UP|TOTAL)\s+\$\s*([\d,]+(?:\.\d+)?)\s*$",
+            layout,
+        ):
+            name = re.sub(r"[- ]", "", match.group(1).upper())
+            key = {"SUBTOTAL": "sub_total", "MARKUP": "mark_up", "TOTAL": "total"}[name]
+            footer_amounts[key] = float(match.group(2).replace(",", ""))
+        if re.search(r"(?i)THIS IS A BUDGETARY ESTIMATE", layout):
+            estimate_data["budgetary"] = True
+    first_page = reader.pages[0].extract_text() or "" if num_pages else ""
+    estimate_data["budgetary"] = bool(estimate_data.get("budgetary") or
+        re.search(r"(?i)\bbudgetary estimate\b", first_page))
+    estimate_data["totals"].update(footer_amounts)
+    from layout_parser import extract_layout
+    exclusions=[]
+    priced_rows, sign_rows = extract_layout(reader,exclusions)
+    estimate_data["exclusions"]=exclusions
+    if priced_rows:
+        estimate_data["priced_rows"] = priced_rows
+        estimate_data["sign_types"] = sign_rows
+        for category in ("shipping", "installation", "permitting"):
+            estimate_data[category] = [r for r in priced_rows if r["category"] == category]
     return estimate_data
 
 
@@ -1046,8 +1077,12 @@ def generate_excel_from_data(estimate_data: dict, output_path: str):
 
     write_cell(ws, shift_cell_ref("F49", footer_row_offset), shipping_total if shipping_total is not None else 0.00)
     write_cell(ws, shift_cell_ref("F53", footer_row_offset), install_total if install_total is not None else 0.00)
-    if grand_total is not None:
-        write_cell(ws, shift_cell_ref("F54", footer_row_offset), grand_total)
+    # Source total is an audit value, not the rounded proposal total.
+    f = lambda cell: shift_cell_ref(cell, footer_row_offset)
+    for cell in ("F51", "F52"):
+        write_cell(ws, f(cell), None)
+    ws[f("F54")].value = "=" + "+".join(f(c) for c in ("F48", "F49", "F50", "F52", "F53"))
+    ws[f("F62")].value = f"={f('F54')}*{f('D62')}"
 
     approximate_autofit_rows(ws, row_start=27, row_end=ws.max_row, text_cols=["C"], min_height=15.0)
     restore_row_heights(ws, footer_row_heights, footer_row_offset)
@@ -1249,3 +1284,8 @@ async def generate_proposal_from_pdf_action(
     except Exception as e:
         logging.error("Error processing GPT Action PDF: %s", e, exc_info=True)
         raise HTTPException(status_code=500, detail=f"Error processing GPT Action PDF: {str(e)}")
+
+# The original GPT Actions endpoints remain available during migration.
+import sys
+from mcp_endpoint import attach_mcp
+mcp_server = attach_mcp(app, sys.modules[__name__])

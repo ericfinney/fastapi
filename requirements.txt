@@ -7,3 +7,5 @@ requests==2.34.2
 pydantic==2.13.5
 pypdf==6.19.0
 boto3==1.43.83
+
+mcp==1.29.0

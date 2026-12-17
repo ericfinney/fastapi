@@ -19,7 +19,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY main.py .
+COPY main.py copy_ready.py mcp_endpoint.py layout_parser.py review_pipeline.py ./
 COPY templates/ templates/
 COPY assets/ assets/
 
